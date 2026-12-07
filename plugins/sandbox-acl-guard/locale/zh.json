@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "沙盒 ACL 清理",
+    "description": "清理 DSH 的 Windows 沙盒留在工作区目录上的 ACL 条目与 Low 完整性标签，避免该目录下的其他软件被连带影响。"
+  }
+}

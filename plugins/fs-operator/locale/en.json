@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "File operations",
+    "description": "Moves, renames, and copies files and folders, and deletes only to the OS Recycle Bin. Adds the fs_move, fs_rename, fs_copy, and fs_delete tools, records an audit trail, and blocks rm/mv/cp issued through shell tools."
+  }
+}

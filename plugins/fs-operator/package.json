@@ -1,0 +1,25 @@
+{
+  "name": "@local/dsh-fs-operator",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Recycle-bin-only file operations (move, rename, copy, delete) for agents, with an audit trail and a shell file-command guard.",
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md"
+  ],
+  "license": "MIT",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

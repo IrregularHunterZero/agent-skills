@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "文件操作",
+    "description": "移动、重命名、复制文件与目录，删除只进系统回收站。新增 fs_move / fs_rename / fs_copy / fs_delete 四个工具，记录审计日志，并拦截 shell 工具里的 rm/mv/cp 等删改命令。"
+  }
+}

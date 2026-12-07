@@ -1,0 +1,3 @@
+- insert:
+    - id: fs-operator
+      name: '@local/dsh-fs-operator'

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Sandbox ACL guard",
+    "description": "Repairs the ACL entry and Low integrity label that DSH's Windows sandbox leaves on a workspace directory, so other software under that directory keeps working."
+  }
+}

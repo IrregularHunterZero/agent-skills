@@ -1,0 +1,9 @@
+- insert:
+    - id: sandbox-acl-guard
+      name: '@local/dsh-sandbox-acl-guard'
+      config:
+        enabled: true
+        delayMs: 1500
+        paths:
+          - 'E:\Program Files\Steam\steamapps'
+          - 'D:\Thinking'

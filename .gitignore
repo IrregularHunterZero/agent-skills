@@ -1,0 +1,24 @@
+# 白名单仓库：只放行下面列出的路径，其余一切忽略。
+# 新增 skill（skills/ 下任意目录）自动纳入；新增插件必须在 §插件 中补一行。
+#
+# 硬规则：
+#   - 只用 `git add -A`，禁止 `git add -f`。
+#   - commit 前核对 `git status --porcelain`，出现白名单以外的路径就停下来查规则。
+#   - skills/ 视为公开内容：里面不许有密钥、令牌、个人路径。有就是不配当 skill。
+
+# 1. 先忽略所有文件与目录
+/*
+!/.gitignore
+
+# 2. 白名单（逐条放行）
+!/AGENTS.md
+!/README.md
+!/skills/
+!/plugins/
+
+# 3. 白名单目录内部：禁止依赖与临时产物
+**/node_modules/
+**/.git/
+*.log
+*.pid
+*.tmp

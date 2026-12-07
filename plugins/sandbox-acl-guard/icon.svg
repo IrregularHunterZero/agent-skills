@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Sandbox ACL guard">
+  <rect width="64" height="64" rx="14" fill="#1f2937"/>
+  <path d="M32 12l16 6v12c0 11-7 18-16 22-9-4-16-11-16-22V18l16-6z" fill="none" stroke="#60a5fa" stroke-width="3"/>
+  <path d="M24 32l6 6 12-12" fill="none" stroke="#34d399" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
