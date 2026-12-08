@@ -9,7 +9,7 @@ DSH（DeepSeek Harness）全局配置里由本人维护的部分：全局 skill 
 ```
 skills/                         全局 skill，安装到 ~/.dsh/skills/<name>/
   workspace-path-first/         路径解析与边界判断（P0 细则）
-  file-write-ops/               文件写操作：必须用 write / edit / fs_*
+  file-write-ops/               文件操作：检查、写入、删除、移动、复制一律用工具
   sandbox-outside-ops/          沙箱外读、写、执行（含 reference/）
   temp-file-lifecycle/          临时与过程文件的放置、清理
   skill-authoring/              写 skill 的方法与模板

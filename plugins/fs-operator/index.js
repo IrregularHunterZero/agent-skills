@@ -1,12 +1,13 @@
 /**
  * fs-operator: recycle-bin-only file operations for agents.
  *
- * Exposes four structured tools (fs_move, fs_rename, fs_copy, fs_delete) so a
- * model never needs `mv` / `cp` / `rm` from a shell, where a mis-expanded
- * variable, a missing quote, or a computed path cannot be reviewed before it
- * runs. Every call resolves one explicit source and one explicit destination,
- * counts what it is about to touch, refuses to overwrite silently, sends
- * deletions to the OS Recycle Bin, and records an audit line.
+ * Exposes eight structured tools (fs_list, fs_stat, fs_hash, fs_mkdir, fs_move,
+ * fs_rename, fs_copy, fs_delete) so a model never needs `ls` / `mv` / `cp` /
+ * `rm` / `Get-FileHash` from a shell, where a mis-expanded variable, a missing
+ * quote, or a computed path cannot be reviewed before it runs. Every call
+ * resolves one explicit path, counts what it is about to touch, refuses to
+ * overwrite silently, sends deletions to the OS Recycle Bin, and records an
+ * audit line.
  *
  * Permissions follow the session sandbox policy resolved per call
  * (`ctx.sandboxPolicy`): read-only refuses writes, workspace-write stays
@@ -24,7 +25,8 @@
  */
 
 import { spawn } from 'node:child_process'
-import { promises as fsp, constants as fsConstants } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { promises as fsp, constants as fsConstants, createReadStream } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -65,6 +67,69 @@ const OUTPUT_SCHEMA = {
   required: ['summary', 'source', 'kind', 'entries', 'bytes'],
 }
 
+const LIST_OUTPUT = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    summary: { type: 'string' },
+    path: { type: 'string' },
+    kind: { type: 'string', enum: ['directory'] },
+    entries: { type: 'integer' },
+    items: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          name: { type: 'string' },
+          kind: { type: 'string', enum: ['file', 'directory', 'symlink', 'other'] },
+          size: { type: 'integer' },
+        },
+        required: ['name', 'kind', 'size'],
+      },
+    },
+  },
+  required: ['summary', 'path', 'kind', 'entries', 'items'],
+}
+
+const STAT_OUTPUT = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    summary: { type: 'string' },
+    path: { type: 'string' },
+    kind: { type: 'string', enum: ['file', 'directory', 'symlink', 'other'] },
+    size: { type: 'integer' },
+    modified: { type: 'string' },
+    entries: { type: 'integer' },
+  },
+  required: ['summary', 'path', 'kind', 'size', 'modified'],
+}
+
+const HASH_OUTPUT = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    summary: { type: 'string' },
+    path: { type: 'string' },
+    algorithm: { type: 'string', enum: ['sha256', 'sha1', 'md5'] },
+    digest: { type: 'string' },
+    bytes: { type: 'integer' },
+  },
+  required: ['summary', 'path', 'algorithm', 'digest', 'bytes'],
+}
+
+const MKDIR_OUTPUT = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    summary: { type: 'string' },
+    path: { type: 'string' },
+    kind: { type: 'string', enum: ['directory'] },
+  },
+  required: ['summary', 'path', 'kind'],
+}
+
 function fail(message) {
   throw new Error(message)
 }
@@ -98,6 +163,26 @@ function formatBytes(bytes) {
 
 function formatCount(entries) {
   return entries === 1 ? '1 entry' : `${entries} entries`
+}
+
+function kindOf(stat) {
+  if (stat === undefined) return 'unknown'
+  if (stat.isSymbolicLink()) return 'symlink'
+  if (stat.isDirectory()) return 'directory'
+  if (stat.isFile()) return 'file'
+  return 'other'
+}
+
+/** Hash one file by streaming it, so size does not bound memory. */
+async function hashFile(target, algorithm, signal) {
+  const hash = createHash(algorithm)
+  let bytes = 0
+  for await (const chunk of createReadStream(target)) {
+    signal.throwIfAborted()
+    bytes += chunk.length
+    hash.update(chunk)
+  }
+  return { digest: hash.digest('hex'), bytes }
 }
 
 /**
@@ -247,7 +332,12 @@ function writableRoots(policy) {
 /** Fallback fence used only when the host has no sandbox-policy service. */
 async function assertLegacyContained(scope, target) {
   if (!scope.confineToWorkingDirectory) return
-  const parentReal = await realpathIfPresent(path.dirname(target))
+  let dir = path.dirname(target)
+  let parentReal = await realpathIfPresent(dir)
+  while (parentReal === undefined && !isDriveRoot(dir)) {
+    dir = path.dirname(dir)
+    parentReal = await realpathIfPresent(dir)
+  }
   if (parentReal === undefined) fail(`destination directory does not exist: ${path.dirname(target)}`)
   if (!samePath(parentReal, scope.rootReal) && !isInside(scope.rootReal, parentReal)) {
     fail(`path escapes the working directory ${scope.root}: ${target} (the fs_* tools follow the session sandbox policy; ask the user before touching files outside)`)
@@ -264,7 +354,13 @@ async function assertPolicyWritable(scope, target) {
   if (roots === undefined) return assertLegacyContained(scope, target)
   if (roots === null) return
   if (roots.length === 0) fail('the session sandbox is read-only; this file modification is refused')
-  const parentReal = await realpathIfPresent(path.dirname(target))
+  // A new directory may be several levels deep; judge the nearest existing ancestor.
+  let dir = path.dirname(target)
+  let parentReal = await realpathIfPresent(dir)
+  while (parentReal === undefined && !isDriveRoot(dir)) {
+    dir = path.dirname(dir)
+    parentReal = await realpathIfPresent(dir)
+  }
   if (parentReal === undefined) fail(`destination directory does not exist: ${path.dirname(target)}`)
   const existingReal = await realpathIfPresent(target)
   const candidates = existingReal === undefined ? [parentReal] : [parentReal, existingReal]
@@ -912,6 +1008,147 @@ export function apply(ctx, config) {
           tool: 'fs_delete', source: source.absolute, destination: null,
           entries: scan.entries, bytes: scan.bytes, recycled: recycled ?? null, ok: true,
         }, { summary, source: source.absolute, kind: scan.kind, entries: scan.entries, bytes: scan.bytes })
+      },
+    },
+    {
+      name: 'fs_list',
+      description:
+        'List one directory: every direct entry with its kind (file, directory, symlink) and byte size. Reads only, so the sandbox policy does not fence it. Use this instead of ls / dir / Get-ChildItem when you need to know what a path contains.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          path: { type: 'string', description: 'Directory to list: relative to the working directory, or absolute. Defaults to the working directory.' },
+        },
+      },
+      output: { schema: LIST_OUTPUT, render: (_args, value) => renderSummary(value) },
+      async execute(rawArgs, exec) {
+        const args = requireObject(rawArgs)
+        const scope = await context(exec)
+        const input = typeof args.path === 'string' && args.path.trim() !== '' ? args.path : '.'
+        const target = path.resolve(scope.root, input)
+        let stat
+        try {
+          stat = await fsp.lstat(target)
+        } catch {
+          fail(`path does not exist: ${input}`)
+        }
+        if (!stat.isDirectory()) fail(`not a directory: ${target}`)
+        const dirents = await fsp.readdir(target, { withFileTypes: true })
+        const items = []
+        for (const entry of dirents) {
+          exec.signal.throwIfAborted()
+          if (items.length >= option.maxEntries) fail(`refusing to list more than ${option.maxEntries} entries; list a subdirectory`)
+          const kind = entry.isSymbolicLink() ? 'symlink' : entry.isDirectory() ? 'directory' : entry.isFile() ? 'file' : 'other'
+          let size = 0
+          if (kind === 'file') {
+            try {
+              size = (await fsp.lstat(path.join(target, entry.name))).size
+            } catch {
+              size = 0
+            }
+          }
+          items.push({ name: entry.name, kind, size })
+        }
+        const summary = `${formatCount(items.length)} in ${target}.`
+        return { summary, path: target, kind: 'directory', entries: items.length, items }
+      },
+    },
+    {
+      name: 'fs_stat',
+      description:
+        'Report one path: whether it is a file, directory, or symlink, the byte size for files, the direct-entry count for directories, and the last-modified time. Reads only. Use this instead of stat / Test-Path / Get-Item.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          path: { type: 'string', description: 'Path to inspect: relative to the working directory, or absolute.' },
+        },
+        required: ['path'],
+      },
+      output: { schema: STAT_OUTPUT, render: (_args, value) => renderSummary(value) },
+      async execute(rawArgs, exec) {
+        const args = requireObject(rawArgs)
+        const scope = await context(exec)
+        if (typeof args.path !== 'string' || args.path.trim() === '') fail('path must be a non-empty string')
+        const target = path.resolve(scope.root, args.path)
+        let stat
+        try {
+          stat = await fsp.lstat(target)
+        } catch {
+          fail(`path does not exist: ${args.path}`)
+        }
+        const kind = kindOf(stat)
+        const value = { path: target, kind, size: stat.size, modified: stat.mtime.toISOString() }
+        if (kind === 'directory') value.entries = (await fsp.readdir(target)).length
+        const sizeNote = kind === 'directory' ? formatCount(value.entries) : formatBytes(stat.size)
+        return { ...value, summary: `${kind}: ${target} (${sizeNote}, modified ${value.modified}).` }
+      },
+    },
+    {
+      name: 'fs_hash',
+      description:
+        'Compute a file digest by streaming the file: sha256 by default, sha1 and md5 on request. Refuses directories and symlinks. Reads only. Use this instead of Get-FileHash / certutil / sha256sum.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          path: { type: 'string', description: 'File to hash: relative to the working directory, or absolute.' },
+          algorithm: { type: 'string', enum: ['sha256', 'sha1', 'md5'], description: 'Digest algorithm; defaults to sha256.' },
+        },
+        required: ['path'],
+      },
+      output: { schema: HASH_OUTPUT, render: (_args, value) => renderSummary(value) },
+      async execute(rawArgs, exec) {
+        const args = requireObject(rawArgs)
+        const scope = await context(exec)
+        if (typeof args.path !== 'string' || args.path.trim() === '') fail('path must be a non-empty string')
+        const algorithm = args.algorithm ?? 'sha256'
+        if (!['sha256', 'sha1', 'md5'].includes(algorithm)) fail(`unsupported algorithm: ${algorithm}; use sha256, sha1, or md5`)
+        const target = path.resolve(scope.root, args.path)
+        let stat
+        try {
+          stat = await fsp.lstat(target)
+        } catch {
+          fail(`path does not exist: ${args.path}`)
+        }
+        if (!stat.isFile()) fail(`hash requires a regular file: ${args.path}`)
+        const { digest, bytes } = await hashFile(target, algorithm, exec.signal)
+        return { summary: `${algorithm}: ${digest}  ${target} (${formatBytes(bytes)}).`, path: target, algorithm, digest, bytes }
+      },
+    },
+    {
+      name: 'fs_mkdir',
+      description:
+        'Create one directory. Permissions follow the session sandbox policy, and operating-system directories are refused. Use this instead of mkdir / New-Item -ItemType Directory.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          path: { type: 'string', description: 'Directory to create: relative to the working directory, or absolute when the sandbox policy allows writing there.' },
+          recursive: { type: 'boolean', description: 'Create missing parent directories. Defaults to false.' },
+        },
+        required: ['path'],
+      },
+      output: { schema: MKDIR_OUTPUT, render: (_args, value) => renderSummary(value) },
+      async execute(rawArgs, exec) {
+        const args = requireObject(rawArgs)
+        const recursive = requireBoolean(args, 'recursive')
+        const scope = await context(exec)
+        if (typeof args.path !== 'string' || args.path.trim() === '') fail('path must be a non-empty string')
+        const target = path.resolve(scope.root, args.path)
+        if (samePath(target, scope.root)) fail(`directory already exists: ${target}`)
+        if (await realpathIfPresent(target) !== undefined) fail(`directory already exists: ${target}`)
+        assertNotSystemPath(target)
+        await assertPolicyWritable(scope, target)
+        try {
+          await fsp.mkdir(target, { recursive })
+        } catch (error) {
+          if (error?.code === 'EEXIST') fail(`directory already exists: ${target}`)
+          if (error?.code === 'ENOENT') fail(`parent directory does not exist: ${path.dirname(target)} (pass recursive: true)`)
+          throw error
+        }
+        return { summary: `Created directory: ${target}.`, path: target, kind: 'directory' }
       },
     },
   ]

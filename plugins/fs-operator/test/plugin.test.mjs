@@ -296,6 +296,62 @@ await test('audit trail records operations', async () => {
   assert.ok(lines.some((line) => line.tool === 'fs_rename' && line.ok === true))
 })
 
+await test('fs_list reports entries with kind and size', async () => {
+  await fsp.mkdir(path.join(root, 'listme', 'nested'), { recursive: true })
+  await fsp.writeFile(path.join(root, 'listme', 'x.txt'), 'abc')
+  const value = await run(tools, 'fs_list', { path: 'listme' })
+  assert.equal(value.kind, 'directory')
+  assert.equal(value.entries, 2)
+  const file = value.items.find((item) => item.name === 'x.txt')
+  const dir = value.items.find((item) => item.name === 'nested')
+  assert.equal(file.kind, 'file')
+  assert.equal(file.size, 3)
+  assert.equal(dir.kind, 'directory')
+})
+
+await test('fs_list defaults to the working directory', async () => {
+  const value = await run(tools, 'fs_list', {})
+  assert.equal(value.path, root)
+  assert.ok(value.entries >= 1)
+})
+
+await test('fs_stat distinguishes file and directory', async () => {
+  const file = await run(tools, 'fs_stat', { path: 'listme/x.txt' })
+  assert.equal(file.kind, 'file')
+  assert.equal(file.size, 3)
+  const dir = await run(tools, 'fs_stat', { path: 'listme' })
+  assert.equal(dir.kind, 'directory')
+  assert.equal(dir.entries, 2)
+  await expectFailure(() => run(tools, 'fs_stat', { path: 'missing-path' }), /does not exist/)
+})
+
+await test('fs_hash computes sha256 and md5', async () => {
+  const value = await run(tools, 'fs_hash', { path: 'listme/x.txt' })
+  assert.equal(value.algorithm, 'sha256')
+  assert.equal(value.digest, 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad')
+  assert.equal(value.bytes, 3)
+  const md5 = await run(tools, 'fs_hash', { path: 'listme/x.txt', algorithm: 'md5' })
+  assert.equal(md5.algorithm, 'md5')
+  assert.equal(md5.digest, '900150983cd24fb0d6963f7d28e17f72')
+  await expectFailure(() => run(tools, 'fs_hash', { path: 'listme' }), /regular file/)
+})
+
+await test('fs_mkdir creates nested directories and refuses a duplicate', async () => {
+  const value = await run(tools, 'fs_mkdir', { path: 'made/deep', recursive: true })
+  assert.equal(value.path, path.join(root, 'made', 'deep'))
+  assert.equal(await fsp.access(path.join(root, 'made', 'deep')).then(() => true, () => false), true)
+  await expectFailure(() => run(tools, 'fs_mkdir', { path: 'made/deep', recursive: true }), /already exists/)
+})
+
+await test('fs_mkdir without recursive refuses a missing parent', async () => {
+  await expectFailure(() => run(tools, 'fs_mkdir', { path: 'no/parent/dir' }), /parent directory does not exist/)
+})
+
+await test('fs_mkdir honors a read-only policy', async () => {
+  const ro = makeCtx(root, {}, { mode: 'read-only', workspaceRoot: root })
+  await expectFailure(() => run(ro.tools, 'fs_mkdir', { path: 'nope' }), /read-only/)
+})
+
 await test('a read-only policy refuses writes', async () => {
   const ro = makeCtx(root, {}, { mode: 'read-only', workspaceRoot: root })
   await expectFailure(() => run(ro.tools, 'fs_delete', { path: 'a.txt' }), /read-only/)

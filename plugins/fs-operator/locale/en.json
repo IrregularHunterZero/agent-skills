@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "File operations",
-    "description": "Moves, renames, and copies files and folders, and deletes only to the OS Recycle Bin. Permissions follow the session sandbox policy; drive roots, operating-system directories, and directories containing the workspace are always refused. Adds the fs_move, fs_rename, fs_copy, and fs_delete tools, records an audit trail, and blocks rm/mv/cp and direct deletion APIs issued through shell tools."
+    "description": "Inspects, moves, renames, and copies files and folders, and deletes only to the OS Recycle Bin. Adds fs_list, fs_stat, fs_hash, fs_mkdir, fs_move, fs_rename, fs_copy, and fs_delete; permissions follow the session sandbox policy; drive roots, operating-system directories, and directories containing the workspace are always refused; records an audit trail and blocks rm/mv/cp and direct deletion APIs issued through shell tools."
   }
 }

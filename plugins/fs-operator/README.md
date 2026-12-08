@@ -7,12 +7,16 @@
 
 | 工具 | 作用 |
 |---|---|
+| `fs_list` | 列目录：每个条目的类型（文件 / 目录 / 符号链接）与字节数 |
+| `fs_stat` | 查一个路径：是文件还是目录、大小、目录的直接子项数、修改时间 |
+| `fs_hash` | 流式计算文件摘要（默认 sha256，可 sha1 / md5） |
+| `fs_mkdir` | 建目录；`recursive` 可建多级 |
 | `fs_move` | 移动文件/目录；目标可写新路径，也可写一个已存在的目录（移入其中） |
 | `fs_rename` | 原地改名；`name` 只能是单个文件名，不接受路径 |
 | `fs_copy` | 递归复制文件/目录，不跟随符号链接，源不会被改动 |
 | `fs_delete` | **只把目标移入系统回收站**，不做永久删除 |
 
-四个工具都是结构化参数，不做 shell 展开、不接通配符，每次只处理一个显式路径。
+八个工具都是结构化参数，不做 shell 展开、不接通配符，每次只处理一个显式路径。`fs_list`、`fs_stat`、`fs_hash` 只读，不受写围栏限制；写入类工具按会话沙盒策略校验。
 
 ## 安全规则
 
@@ -21,7 +25,7 @@
 3. **权限跟随会话沙盒策略。** 每次调用都用 `ctx.sandboxPolicy.resolve()` 取本次策略：`read-only` 直接拒绝写入，`workspace-write` 只能写 `workspaceRoot` 与 `additionalWritableRoots`（目标及其父目录按 realpath 校验，防止借链接跳出），`danger-full-access` 取消路径限制。宿主没有该服务时才退回配置项 `confineToWorkingDirectory`。
 4. **硬拒绝不受策略影响。** 无论 `danger-full-access` 还是任何配置，都拒绝：工作目录本身、包含工作目录的父目录、盘符根及其直接子项（不允许从盘根级别开始删）、用户主目录、系统目录（`C:\Windows`、`Program Files`、`ProgramData` 等）、各盘 `$Recycle.Bin`、本插件审计目录、符号链接路径。
 5. **先算影响再动手。** 先统计条目数与字节数，超过上限（默认 20000 条 / 2 GiB 回收体积）即拒绝，不做「先跑起来再说」。
-6. **shell 拦截。** 通过 `ctx.tools.guard()` 拦截 `bash` / `pwsh` 里以删改文件为目的的命令（`rm`、`mv`、`cp`、`del`、`rd`、`Remove-Item`、`Move-Item`、`robocopy`、`git clean` 等，含管道后段），也拦截 `[System.IO.File]::Delete`、`[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory` 这类绕过 verb 匹配的直调 API，并把模型指向上面四个工具。该拦截是同步、单调的，其他插件的顺序改不回放行。
+6. **shell 拦截。** 通过 `ctx.tools.guard()` 拦截 `bash` / `pwsh` 里以删改文件为目的的命令（`rm`、`mv`、`cp`、`del`、`rd`、`Remove-Item`、`Move-Item`、`robocopy`、`git clean` 等，含管道后段），也拦截 `[System.IO.File]::Delete`、`[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory` 这类绕过 verb 匹配的直调 API，并把模型指向 `fs_*` 工具。该拦截是同步、单调的，其他插件的顺序改不回放行。
 7. **审计留痕。** 每次操作成功写一行 JSONL 到 `<工作目录>/.dsh/fs-operator/history.jsonl`（含时间、工具、源、目标、条目数、字节数）；覆盖操作另记 `overwrote: true` 与 `recycled` 结论（旧目标是否确认进入回收站），超过 5 MiB 自动轮转为 `history.jsonl.1`。
 
 ## 配置
@@ -66,4 +70,4 @@
 <workspace>/fs-operator
 ```
 
-装好后插件列表里出现 **文件操作** / **File operations**，新会话中模型即可看到四个 `fs_*` 工具。卸载或停用该插件后，shell 拦截与四个工具一起消失，命令行恢复原样。
+装好后插件列表里出现 **文件操作** / **File operations**，新会话中模型即可看到八个 `fs_*` 工具。卸载或停用该插件后，shell 拦截与这些工具一起消失，命令行恢复原样。
