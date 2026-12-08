@@ -1022,6 +1022,7 @@ export function apply(ctx, config) {
         },
       },
       output: { schema: LIST_OUTPUT, render: (_args, value) => renderSummary(value) },
+      isConcurrencySafe: () => true,
       async execute(rawArgs, exec) {
         const args = requireObject(rawArgs)
         const scope = await context(exec)
@@ -1067,6 +1068,7 @@ export function apply(ctx, config) {
         required: ['path'],
       },
       output: { schema: STAT_OUTPUT, render: (_args, value) => renderSummary(value) },
+      isConcurrencySafe: () => true,
       async execute(rawArgs, exec) {
         const args = requireObject(rawArgs)
         const scope = await context(exec)
@@ -1099,6 +1101,7 @@ export function apply(ctx, config) {
         required: ['path'],
       },
       output: { schema: HASH_OUTPUT, render: (_args, value) => renderSummary(value) },
+      isConcurrencySafe: () => true,
       async execute(rawArgs, exec) {
         const args = requireObject(rawArgs)
         const scope = await context(exec)
