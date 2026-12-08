@@ -8,8 +8,16 @@
  * counts what it is about to touch, refuses to overwrite silently, sends
  * deletions to the OS Recycle Bin, and records an audit line.
  *
- * A shell guard additionally denies destructive file verbs issued through the
- * bash/pwsh tools and points the model at these tools instead.
+ * Permissions follow the session sandbox policy resolved per call
+ * (`ctx.sandboxPolicy`): read-only refuses writes, workspace-write stays
+ * inside its writable roots, danger-full-access lifts the path fence. A small
+ * set of refusals survives every policy: the working directory and its
+ * ancestors, drive roots and their direct children, operating-system files,
+ * the Recycle Bin store, and symlinked paths.
+ *
+ * A shell guard additionally denies destructive file verbs — including direct
+ * .NET deletion APIs the verb pass cannot see — issued through the bash/pwsh
+ * tools and points the model at these tools instead.
  *
  * The plugin has no runtime dependency: it imports only node: builtins, so it
  * activates from any profile without resolving a peer package.
@@ -29,7 +37,7 @@ const AUDIT_FILE = 'history.jsonl'
 const AUDIT_ROTATE_BYTES = 5 * 1024 * 1024
 
 const DEFAULTS = {
-  /** Refuse any operation whose resolved source or destination leaves the session working directory. */
+  /** Fallback fence when the host exposes no sandbox-policy service; a resolved policy wins when present. */
   confineToWorkingDirectory: true,
   /** Deny destructive file verbs in shell tools and point at the fs_* tools. */
   blockShellFileOps: true,
@@ -135,19 +143,65 @@ function isAuditProtected(target, root) {
   return [audit, dsh].some((protectedPath) => samePath(target, protectedPath))
 }
 
+/** Windows system directories that stay off-limits whatever the sandbox policy says. */
+const SYSTEM_DRIVE = (process.env.SystemDrive ?? 'C:').toUpperCase()
+
+function osProtectedRoots() {
+  if (process.platform !== 'win32') return []
+  const system = `${SYSTEM_DRIVE}\\`
+  return [
+    path.join(system, 'Windows'),
+    path.join(system, 'Program Files'),
+    path.join(system, 'Program Files (x86)'),
+    path.join(system, 'ProgramData'),
+    path.join(system, 'Boot'),
+    path.join(system, 'Recovery'),
+    path.join(system, 'System Volume Information'),
+  ]
+}
+
+const OS_PROTECTED_ROOTS = osProtectedRoots()
+
+/** Refuse operating-system files and the Recycle Bin store of any drive. */
+function assertNotSystemPath(target) {
+  const normalized = path.normalize(target)
+  for (const protectedRoot of OS_PROTECTED_ROOTS) {
+    if (samePath(normalized, protectedRoot) || isInside(protectedRoot, normalized)) {
+      fail(`refusing to touch operating-system files: ${normalized}`)
+    }
+  }
+  const bin = path.join(`${path.parse(normalized).root}`, '$Recycle.Bin')
+  if (samePath(normalized, bin) || isInside(bin, normalized)) {
+    fail(`refusing to touch the Recycle Bin store: ${normalized}`)
+  }
+}
+
+/** Refuse a delete that starts at drive-root level: a root or one of its direct children. */
+function assertNotDriveLevel(target) {
+  const normalized = path.normalize(target)
+  if (isDriveRoot(normalized) || /^[A-Za-z]:[\\/]?$/.test(normalized) || normalized === path.sep) {
+    fail(`refusing to operate on an entire drive or volume root: ${normalized}`)
+  }
+  if (isDriveRoot(path.dirname(normalized))) {
+    fail(`refusing to delete at drive-root level: ${normalized} (name a directory further inside the volume)`)
+  }
+}
+
 /**
- * Refuse anything whose removal would take out more than the agent can name:
- * filesystem roots, a whole drive, the session directory, the home directory,
- * and the standard top-level data directories under either root.
+ * Refuse any removal that would take out more than the agent can name: the
+ * working directory, a directory that contains it, filesystem roots, a whole
+ * drive, the home directory, operating-system files, and the standard
+ * top-level data directories.
  */
 function assertDeletable(target, root) {
-  if (isDriveRoot(target)) fail(`refusing to operate on a filesystem root: ${target}`)
-  if (/^[A-Za-z]:[\\/]?$/.test(target) || target === path.sep) {
-    fail(`refusing to operate on an entire drive or volume root: ${target}`)
-  }
+  assertNotDriveLevel(target)
   if (samePath(target, root)) fail(`refusing to operate on the working directory itself: ${target}`)
+  if (isInside(target, root)) {
+    fail(`refusing to operate on a directory that contains the working directory: ${target}`)
+  }
   if (samePath(target, os.homedir())) fail(`refusing to operate on the home directory itself: ${target}`)
   if (isAuditProtected(target, root)) fail(`refusing to operate on the fs-operator audit directory: ${target}`)
+  assertNotSystemPath(target)
   const home = path.normalize(os.homedir())
   const leaf = path.basename(path.normalize(target)).toLowerCase()
   for (const protectedRoot of new Set([path.parse(home).root, home])) {
@@ -166,23 +220,71 @@ async function realpathIfPresent(p) {
   }
 }
 
-async function assertContained(root, rootReal, target, option) {
-  if (!option.confineToWorkingDirectory) return
-  const parentReal = await realpathIfPresent(path.dirname(target))
-  if (parentReal === undefined) fail(`destination directory does not exist: ${path.dirname(target)}`)
-  if (!samePath(parentReal, rootReal) && !isInside(rootReal, parentReal)) {
-    fail(`path escapes the working directory ${root}: ${target} (set confineToWorkingDirectory: false only with the user's explicit consent)`)
+/** Read this call's sandbox policy from the host service; undefined when absent. */
+function resolveSandboxPolicy(ctx, agent) {
+  let service
+  try {
+    service = ctx.get('sandboxPolicy')
+  } catch {
+    return undefined
   }
-  const existingReal = await realpathIfPresent(target)
-  if (existingReal !== undefined && !isInside(rootReal, existingReal)) {
-    fail(`existing target resolves outside the working directory ${root}: ${target}`)
+  if (service === undefined || typeof service.resolve !== 'function') return undefined
+  try {
+    return service.resolve(agent?.session === undefined ? {} : { session: agent.session })
+  } catch {
+    return undefined
   }
 }
 
-/** Resolve the caller's model-facing path into an absolute path and verify the source. */
-async function resolveSource(value, option) {
+/** Writable roots a policy grants, `null` for anywhere, `[]` for read-only, undefined for no policy. */
+function writableRoots(policy) {
+  if (policy === undefined) return undefined
+  if (policy.mode === 'danger-full-access') return null
+  if (policy.mode === 'read-only') return []
+  return [policy.workspaceRoot, ...(policy.additionalWritableRoots ?? [])]
+}
+
+/** Fallback fence used only when the host has no sandbox-policy service. */
+async function assertLegacyContained(scope, target) {
+  if (!scope.confineToWorkingDirectory) return
+  const parentReal = await realpathIfPresent(path.dirname(target))
+  if (parentReal === undefined) fail(`destination directory does not exist: ${path.dirname(target)}`)
+  if (!samePath(parentReal, scope.rootReal) && !isInside(scope.rootReal, parentReal)) {
+    fail(`path escapes the working directory ${scope.root}: ${target} (the fs_* tools follow the session sandbox policy; ask the user before touching files outside)`)
+  }
+  const existingReal = await realpathIfPresent(target)
+  if (existingReal !== undefined && !isInside(scope.rootReal, existingReal)) {
+    fail(`existing target resolves outside the working directory ${scope.root}: ${target}`)
+  }
+}
+
+/** Enforce the session sandbox policy for a write target. */
+async function assertPolicyWritable(scope, target) {
+  const roots = writableRoots(scope.policy)
+  if (roots === undefined) return assertLegacyContained(scope, target)
+  if (roots === null) return
+  if (roots.length === 0) fail('the session sandbox is read-only; this file modification is refused')
+  const parentReal = await realpathIfPresent(path.dirname(target))
+  if (parentReal === undefined) fail(`destination directory does not exist: ${path.dirname(target)}`)
+  const existingReal = await realpathIfPresent(target)
+  const candidates = existingReal === undefined ? [parentReal] : [parentReal, existingReal]
+  for (const root of roots) {
+    const rootReal = (await realpathIfPresent(root)) ?? root
+    for (const candidate of candidates) {
+      if (samePath(candidate, rootReal) || isInside(rootReal, candidate)) return
+    }
+  }
+  fail(`the session sandbox policy does not allow writing here: ${target} (mode: ${scope.policy.mode}; writable roots: ${roots.join(', ')})`)
+}
+
+/**
+ * Resolve the caller's model-facing path into an absolute path and verify the
+ * source. `mutate: false` is for copy sources: reading outside the policy's
+ * writable roots is allowed, removing is not.
+ */
+async function resolveSource(value, scope, options = {}) {
   if (typeof value !== 'string' || value.trim() === '') fail('path must be a non-empty string')
-  const root = option.root
+  const root = scope.root
   const resolved = path.resolve(root, value)
   if (samePath(resolved, root)) fail(`refusing to operate on the working directory itself: ${root}`)
   let stat
@@ -194,27 +296,18 @@ async function resolveSource(value, option) {
   if (stat.isSymbolicLink()) {
     fail(`symlinks are not supported; resolve the real path first: ${value}`)
   }
-  if (option.confineToWorkingDirectory) {
-    if (!isInside(root, resolved)) fail(`path is outside the working directory ${root}: ${value} (the fs_* tools only operate inside the working directory; move the file inside first or ask the user before touching it)`)
-    const real = await realpathIfPresent(resolved)
-    if (real === undefined) fail(`path does not exist: ${value}`)
-    if (!samePath(real, option.rootReal) && !isInside(option.rootReal, real)) {
-      fail(`path resolves outside the working directory ${root}: ${value}`)
-    }
-  } else {
+  if (options.mutate !== false) {
     assertDeletable(resolved, root)
+    await assertPolicyWritable(scope, resolved)
   }
   return { absolute: resolved, stat }
 }
 
 /** Apply Unix-style "into directory" destination semantics and return the final path. */
-async function resolveDestination(value, source, option) {
+async function resolveDestination(value, source, scope) {
   if (typeof value !== 'string' || value.trim() === '') fail('destination must be a non-empty string')
-  const root = option.root
+  const root = scope.root
   const resolved = path.resolve(root, value)
-  if (option.confineToWorkingDirectory && !isInside(root, resolved)) {
-    fail(`destination is outside the working directory ${root}: ${value} (the fs_* tools only write inside the working directory; choose a path inside it or ask the user before touching files outside)`)
-  }
   let stat
   try {
     stat = await fsp.lstat(resolved)
@@ -227,7 +320,8 @@ async function resolveDestination(value, source, option) {
   if (samePath(final, root)) fail(`refusing to operate on the working directory itself: ${root}`)
   if (isDriveRoot(final)) fail(`refusing to operate on a filesystem root: ${final}`)
   if (stat?.isSymbolicLink()) fail(`destination is a symlink; resolve the real path first: ${value}`)
-  await assertContained(root, option.rootReal, final, option)
+  assertNotSystemPath(final)
+  await assertPolicyWritable(scope, final)
   return { absolute: final, exists: await realpathIfPresent(final) !== undefined }
 }
 
@@ -585,6 +679,24 @@ function detectCatastrophicDelete(command) {
   return undefined
 }
 
+/**
+ * Direct .NET / Visual Basic deletion APIs bypass the destructive-verb pass;
+ * reaching for them from a shell tool is still a file change outside the fs_*
+ * tools, and bypasses the sandbox-policy check those tools apply.
+ */
+const API_FILE_OP_SHAPES = [
+  { pattern: /\[(?:System\.IO\.(?:File|Directory)|Microsoft\.VisualBasic\.FileIO\.FileSystem)\]::Delete(?:File|Directory)?\s*\(/i, label: 'direct .NET file deletion' },
+  { pattern: /\[(?:System\.IO\.(?:File|Directory))\]::(?:Move|Copy)\s*\(/i, label: 'direct .NET file move or copy' },
+]
+
+/** Return the first direct API file operation in a command, if any. */
+function detectApiFileOp(command) {
+  for (const { pattern, label } of API_FILE_OP_SHAPES) {
+    if (pattern.test(command)) return label
+  }
+  return undefined
+}
+
 export function apply(ctx, config) {
   const option = { ...DEFAULTS }
   if (config !== null && typeof config === 'object') {
@@ -600,7 +712,13 @@ export function apply(ctx, config) {
     exec.signal.throwIfAborted()
     const root = path.resolve(await ctx.workingDirectory.ensure(exec.agent, exec.signal))
     const rootReal = (await realpathIfPresent(root)) ?? root
-    return { root, rootReal, confineToWorkingDirectory: option.confineToWorkingDirectory !== false, maxEntries: option.maxEntries }
+    return {
+      root,
+      rootReal,
+      policy: resolveSandboxPolicy(ctx, exec.agent),
+      confineToWorkingDirectory: option.confineToWorkingDirectory !== false,
+      maxEntries: option.maxEntries,
+    }
   }
 
   async function finish(exec, root, record, value) {
@@ -612,12 +730,12 @@ export function apply(ctx, config) {
     {
       name: 'fs_move',
       description:
-        'Move a file or directory to a new path inside the working directory. Moving onto an existing directory places the item inside it; any other existing destination fails unless overwrite is true, which sends the existing destination to the Recycle Bin first. Use this instead of shell mv/move.',
+        'Move a file or directory to a new path. Permissions follow the session sandbox policy: read-only refuses, workspace-write stays inside its writable roots, danger-full-access allows any path the hard safety rules permit. Never removes the working directory, a directory that contains it, drive roots, drive-root-level entries, or operating-system files. Moving onto an existing directory places the item inside it; any other existing destination fails unless overwrite is true, which sends the existing destination to the Recycle Bin first. Use this instead of shell mv/move.',
       parameters: {
         type: 'object',
         additionalProperties: false,
         properties: {
-          path: { type: 'string', description: 'Path to move, relative to the working directory or absolute inside it.' },
+          path: { type: 'string', description: 'Path to move: relative to the working directory, or absolute when the sandbox policy allows writing there.' },
           destination: { type: 'string', description: 'New path, or an existing directory that receives the item.' },
           overwrite: { type: 'boolean', description: 'Replace an existing destination by sending it to the Recycle Bin first. Defaults to false.' },
         },
@@ -658,12 +776,12 @@ export function apply(ctx, config) {
     {
       name: 'fs_rename',
       description:
-        'Rename a file or directory in place. The name is a single new file name without a directory part. Fails when the target name already exists unless overwrite is true, which sends the existing target to the Recycle Bin first.',
+        'Rename a file or directory in place. The name is a single new file name without a directory part. Permissions follow the session sandbox policy: the item must sit inside a writable root. Fails when the target name already exists unless overwrite is true, which sends the existing target to the Recycle Bin first.',
       parameters: {
         type: 'object',
         additionalProperties: false,
         properties: {
-          path: { type: 'string', description: 'Path to rename, relative to the working directory or absolute inside it.' },
+          path: { type: 'string', description: 'Path to rename: relative to the working directory, or absolute when the sandbox policy allows writing there.' },
           name: { type: 'string', description: 'New name for the item, without a directory part.' },
           overwrite: { type: 'boolean', description: 'Replace an existing item with the new name by sending it to the Recycle Bin first. Defaults to false.' },
         },
@@ -685,7 +803,8 @@ export function apply(ctx, config) {
         }
         const final = path.join(path.dirname(source.absolute), newName)
         if (samePath(final, source.absolute)) fail('source and destination are the same path')
-        await assertContained(scope.root, scope.rootReal, final, scope)
+        assertNotSystemPath(final)
+        await assertPolicyWritable(scope, final)
         const scan = await scanTree(source.absolute, exec.signal, scope)
         const exists = await realpathIfPresent(final) !== undefined
         let replaced = null
@@ -710,12 +829,12 @@ export function apply(ctx, config) {
     {
       name: 'fs_copy',
       description:
-        'Copy a file or directory to a new path inside the working directory, recursively and without following symlinks. Destination rules match fs_move; an existing destination fails unless overwrite is true, which sends it to the Recycle Bin first. The source is never modified.',
+        'Copy a file or directory to a new path, recursively and without following symlinks. The source may be read anywhere; the destination must stay inside a writable root of the session sandbox policy. Destination rules match fs_move; an existing destination fails unless overwrite is true, which sends it to the Recycle Bin first. The source is never modified.',
       parameters: {
         type: 'object',
         additionalProperties: false,
         properties: {
-          path: { type: 'string', description: 'Path to copy, relative to the working directory or absolute inside it.' },
+          path: { type: 'string', description: 'Path to copy: relative to the working directory, or any absolute path readable by this process.' },
           destination: { type: 'string', description: 'New path, or an existing directory that receives the copy.' },
           overwrite: { type: 'boolean', description: 'Replace an existing destination by sending it to the Recycle Bin first. Defaults to false.' },
         },
@@ -726,7 +845,7 @@ export function apply(ctx, config) {
         const args = requireObject(rawArgs)
         const overwrite = requireBoolean(args, 'overwrite')
         const scope = await context(exec)
-        const source = await resolveSource(args.path, scope)
+        const source = await resolveSource(args.path, scope, { mutate: false })
         const destination = await resolveDestination(args.destination, source.absolute, scope)
         const scan = await scanTree(source.absolute, exec.signal, scope)
         if (scan.kind === 'directory' && isInside(source.absolute, destination.absolute)) {
@@ -765,12 +884,12 @@ export function apply(ctx, config) {
     {
       name: 'fs_delete',
       description:
-        'Move a file or directory to the OS Recycle Bin instead of deleting it permanently. Refuses the working directory itself, drive roots, the home directory, the audit directory, paths outside the working directory, and trees above the entry or size limit. The result states when the OS removed an item without recording a Recycle Bin entry, so recovery is never assumed. Use this instead of rm/del/Remove-Item.',
+        'Move a file or directory to the OS Recycle Bin instead of deleting it permanently. Permissions follow the session sandbox policy. Always refuses the working directory, a directory that contains it, drive roots and their direct children, operating-system files, the Recycle Bin store, the home directory, the audit directory, and trees above the entry or size limit. The result states when the OS removed an item without recording a Recycle Bin entry, so recovery is never assumed. Use this instead of rm/del/Remove-Item.',
       parameters: {
         type: 'object',
         additionalProperties: false,
         properties: {
-          path: { type: 'string', description: 'Path to delete, relative to the working directory or absolute inside it.' },
+          path: { type: 'string', description: 'Path to delete: relative to the working directory, or absolute when the sandbox policy allows writing there.' },
         },
         required: ['path'],
       },
@@ -779,7 +898,6 @@ export function apply(ctx, config) {
         const args = requireObject(rawArgs)
         const scope = await context(exec)
         const source = await resolveSource(args.path, scope)
-        assertDeletable(source.absolute, scope.root)
         const scan = await scanTree(source.absolute, exec.signal, scope)
         if (scan.bytes > option.maxRecycleBytes) {
           fail(`refusing to recycle ${formatBytes(scan.bytes)} in one call (limit ${formatBytes(option.maxRecycleBytes)}); the OS Recycle Bin may silently delete oversized items permanently`)
@@ -817,6 +935,14 @@ export function apply(ctx, config) {
             `Blocked a catastrophic delete shape (${catastrophic}). A recursive delete whose target is a drive root, a separator, or an unverified variable can erase a whole volume; this is the shape that emptied a drive in the field. `
             + 'Delete specific paths with fs_delete (Recycle Bin, auditable) and verify the absolute path first. This guard is not configurable away.',
           info: { name: 'FsOperatorGuard', code: 'FS_CATASTROPHIC_DELETE' },
+        }
+      }
+      const api = detectApiFileOp(command)
+      if (api !== undefined) {
+        return {
+          reason:
+            `Blocked ${api} issued through a shell tool. File changes must go through fs_move, fs_rename, fs_copy, and fs_delete, which follow the session sandbox policy, send deletions to the Recycle Bin, and keep an audit trail. `
+            + 'If a tool refuses a path, stop and report it instead of reaching for another API.',
         }
       }
       const hit = detectShellFileOp(command)

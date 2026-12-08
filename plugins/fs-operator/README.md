@@ -18,10 +18,10 @@
 
 1. **删除只进回收站。** 优先用 Electron 的 `shell.trashItem`（在桌面宿主内无需子进程）；不可用时 Windows 走 `Microsoft.VisualBasic.FileIO.FileSystem` 的 `SendToRecycleBin`，macOS 走 Finder，Linux 走 `gio trash` / `trash-put`。回收站机制不可用时**直接失败，路径原样保留**，绝不主动降级成永久删除。删除后还会核对系统回收站是否**新增了条目**：没有新增时结果里会明确写「可能已被永久删除、不要假定可还原」；回收站读不到时写「无法验证」，不假装成功。
 2. **默认覆盖即先回收。** 覆盖已有目标必须显式 `overwrite: true`，且旧目标先被移入回收站，再执行新操作。操作中途失败时，错误信息会说明旧目标已在回收站里。回收站没有新增条目时（系统可能已永久删除），summary 与错误信息都写「未确认」，不会谎称旧目标可还原。
-3. **默认限制在工作目录内。** 源、目标、目标父目录都按 realpath 校验，防止借符号链接跳出工作区。要放开需把配置项 `confineToWorkingDirectory` 设为 `false`。
-4. **危险目标拒绝。** 工作目录本身、盘符根、用户主目录、本插件审计目录、符号链接路径一律拒绝。
+3. **权限跟随会话沙盒策略。** 每次调用都用 `ctx.sandboxPolicy.resolve()` 取本次策略：`read-only` 直接拒绝写入，`workspace-write` 只能写 `workspaceRoot` 与 `additionalWritableRoots`（目标及其父目录按 realpath 校验，防止借链接跳出），`danger-full-access` 取消路径限制。宿主没有该服务时才退回配置项 `confineToWorkingDirectory`。
+4. **硬拒绝不受策略影响。** 无论 `danger-full-access` 还是任何配置，都拒绝：工作目录本身、包含工作目录的父目录、盘符根及其直接子项（不允许从盘根级别开始删）、用户主目录、系统目录（`C:\Windows`、`Program Files`、`ProgramData` 等）、各盘 `$Recycle.Bin`、本插件审计目录、符号链接路径。
 5. **先算影响再动手。** 先统计条目数与字节数，超过上限（默认 20000 条 / 2 GiB 回收体积）即拒绝，不做「先跑起来再说」。
-6. **shell 拦截。** 通过 `ctx.tools.guard()` 拦截 `bash` / `pwsh` 里以删改文件为目的的命令（`rm`、`mv`、`cp`、`del`、`rd`、`Remove-Item`、`Move-Item`、`robocopy`、`git clean` 等，含管道后段），并把模型指向上面四个工具。该拦截是同步、单调的，其他插件的顺序改不回放行。
+6. **shell 拦截。** 通过 `ctx.tools.guard()` 拦截 `bash` / `pwsh` 里以删改文件为目的的命令（`rm`、`mv`、`cp`、`del`、`rd`、`Remove-Item`、`Move-Item`、`robocopy`、`git clean` 等，含管道后段），也拦截 `[System.IO.File]::Delete`、`[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory` 这类绕过 verb 匹配的直调 API，并把模型指向上面四个工具。该拦截是同步、单调的，其他插件的顺序改不回放行。
 7. **审计留痕。** 每次操作成功写一行 JSONL 到 `<工作目录>/.dsh/fs-operator/history.jsonl`（含时间、工具、源、目标、条目数、字节数）；覆盖操作另记 `overwrote: true` 与 `recycled` 结论（旧目标是否确认进入回收站），超过 5 MiB 自动轮转为 `history.jsonl.1`。
 
 ## 配置
@@ -42,7 +42,7 @@
 
 | 键 | 默认 | 说明 |
 |---|---|---|
-| `confineToWorkingDirectory` | `true` | 限定会话工作目录；改为 `false` 前应先获得用户明确同意 |
+| `confineToWorkingDirectory` | `true` | 仅在宿主没有 `sandboxPolicy` 服务时的回退围栏；有策略时以策略为准 |
 | `blockShellFileOps` | `true` | 是否启用 shell 删改拦截 |
 | `shellTools` | `["bash","pwsh"]` | 参与拦截的工具名 |
 | `maxEntries` | `20000` | 单次调用允许触及的最大条目数 |

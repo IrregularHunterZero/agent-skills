@@ -1,13 +1,12 @@
 # agent-skills
 
-DSH（DeepSeek Harness）全局配置里由本人维护的部分：全局 skill、自定义插件、以及 `AGENTS.md`。
+DSH（DeepSeek Harness）全局配置里由本人维护的部分：全局 skill 与自定义插件。
 
 这是从 `~/.dsh` 直接建立的仓库。**它只跟踪白名单内的内容**，其余一切（凭证、会话、缓存、运行时、profile 依赖）都在 `.gitignore` 里排除。
 
 ## 目录
 
 ```
-AGENTS.md                       全局指令（P-1 表达方式、P0 工作区边界）
 skills/                         全局 skill，安装到 ~/.dsh/skills/<name>/
   workspace-path-first/         路径解析与边界判断（P0 细则）
   file-write-ops/               文件写操作：必须用 write / edit / fs_*
@@ -26,7 +25,7 @@ plugins/
 
 ## 仓库规则
 
-1. **白名单**：`.gitignore` 先忽略全部，再逐条放行 `AGENTS.md`、`README.md`、`skills/`、`plugins/`。
+1. **白名单**：`.gitignore` 先忽略全部，再逐条放行 `README.md`、`skills/`、`plugins/`。
 2. **只用 `git add -A`**，禁止 `git add -f`；每次提交前核对 `git status --porcelain`，出现白名单外的路径就停下来修规则。
 3. `skills/` 与 `plugins/` 视为公开内容：里面不允许出现密钥、令牌、个人绝对路径。有就是不配当 skill/插件。
 

@@ -8,16 +8,16 @@ metadata:
 
 # 文件写操作规范
 
-> 所有直接写文件的操作**必须**用工具：`write`、`edit`、`fs_delete`、`fs_move`、`fs_rename`、`fs_copy`。命令行只允许用户点名的单条命令（见 §2）。
+> 文件改动一律走工具，命令行不用于写文件。
 
 ## 1. 动作顺序
 
-1. **看目标**：在工作区内 → 直接用工具做；在工作区外 → 先问用户，点名路径与操作，得到同意后再做。`fs_*` 只作用于工作区内：圈外目标会被工具拒绝，此时停下说明边界，让用户选——授权一条点名命令，或用户自己处理；不得自行改用命令行。
-2. **改内容**：整文件新建或替换用 `write`（自动创建父目录；覆盖已有文件时同样只回 `Created file`，覆盖前先 `read` 确认原内容）；局部精确替换用 `edit`（先读再改）。
+1. **手段**：文件写操作只用 `write`、`edit`、`fs_delete`、`fs_move`、`fs_rename`、`fs_copy`。任一工具报拒绝或不可用：停下，向用户申请批准，或说明无法执行；不得改用命令行、别名、`cmd /c`、内联脚本或 `[System.IO.File]::Delete` 这类直调 API 绕过。
+2. **改内容**：整文件新建或替换用 `write`（自动创建父目录；覆盖前先 `read` 确认原内容）；局部精确替换用 `edit`（先读再改）。
 3. **删除**：用 `fs_delete`，目标进系统回收站，可还原。
-4. **移动 / 改名**：用 `fs_move`（`path` + `destination`）/ `fs_rename`（`path` + `name`，`name` 是单个文件名、不带目录）；覆盖已有目标要显式 `overwrite`，旧目标先进回收站，并在回复里说明。覆盖后核对 summary 是否写明旧目标去向；没写「进回收站」就当作未确认（可能被永久删除），在回复里标出。
+4. **移动 / 改名**：用 `fs_move`（`path` + `destination`）或 `fs_rename`（`path` + `name`，`name` 是单个文件名、不带目录）。覆盖已有目标要显式 `overwrite`，旧目标先进回收站，并在回复里说明。
 5. **复制**：用 `fs_copy`。
-6. **工具缺失**：停下说明缺什么、请用户决定；不退回命令行。
+6. **核对**：删除、覆盖后看 summary 是否写明旧目标去向；没写「进回收站」就当作未确认（可能被永久删除），在回复里标出。
 
 ## 2. 允许的命令行
 
@@ -37,6 +37,7 @@ metadata:
 | 复制 / 同步 | `cp` `copy` `xcopy` `robocopy` `Copy-Item` |
 | 写入 / 编辑 | `Set-Content` `Add-Content` `Out-File` `Tee-Object` `tee` `sed -i` `perl -pi` `awk -i inplace` `truncate` `dd of=` `patch` |
 | 内联脚本代写 | `node -e "…writeFileSync…"`、`python -c "open(…,'w')"`、`php -r` 等一次性脚本里做写 / 删 / 替换 |
+| 直调 API | `[System.IO.File]::Delete`、`[System.IO.Directory]::Delete`、`[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile` / `DeleteDirectory`、`[System.IO.File]::Move`、`[System.IO.File]::Copy` |
 | 重定向代写 | 用 `>`、`>>` 写或覆盖文件 |
 
 别名不算换手段：PowerShell 里 `rm` `del` `mv` `cp` `ren` 就是对应 cmdlet；拆成管道、用变量拼路径、`cmd /c` 套一层同样禁止。
@@ -49,8 +50,7 @@ metadata:
 
 ## 5. 自检
 
-1. 命令里出现 `rm` / `mv` / `cp` / `del` / `Set-Content` / `sed -i` / `>` 了吗？出现 → 换成工具（用户点名的单条命令除外）。
+1. 出现 §3 的命令了吗？出现 → 换成工具（用户点名的单条命令除外）。
 2. 我要动的是文件的存在、内容或位置吗？是 → 用 §1 的工具。
-3. 目标在工作区外时，我问了吗？
-4. 工具缺失时，我停手问了吗？
-5. 覆盖或删除后，summary 的回收站结论与 `history.jsonl` 对上了吗？
+3. 被拒绝或没有可用手段时，我停手申请或说明了吗？没有换手段吧？
+4. 覆盖或删除后，summary 的回收站结论与 `history.jsonl` 对上了吗？

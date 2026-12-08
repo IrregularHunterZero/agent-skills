@@ -28,7 +28,7 @@ await fsp.mkdir(path.join(root, 'sub'), { recursive: true })
 
 const { apply } = await import(pluginEntry)
 
-function makeCtx(targetRoot, config) {
+function makeCtx(targetRoot, config, policy) {
   const tools = new Map()
   const guards = []
   const ctx = {
@@ -43,6 +43,10 @@ function makeCtx(targetRoot, config) {
       },
     },
     workingDirectory: { ensure: async () => targetRoot },
+    get(name) {
+      if (name !== 'sandboxPolicy' || policy === undefined) return undefined
+      return { resolve: () => policy }
+    },
     logger: { warn() {} },
   }
   apply(ctx, config)
@@ -152,16 +156,22 @@ await test('move refuses a directory inside itself', async () => {
   await expectFailure(() => run(tools, 'fs_move', { path: 'tree', destination: 'tree' }), /into it|same path|inside/)
 })
 
-await test('paths outside the working directory are refused', async () => {
+await test('without a policy service, writes outside the working directory are refused', async () => {
   await fsp.writeFile(path.join(outsideDir, 'secret.txt'), 'x')
-  await expectFailure(() => run(tools, 'fs_delete', { path: path.join(outsideDir, 'secret.txt') }), /outside the working directory/)
-  await expectFailure(() => run(tools, 'fs_copy', { path: 'a.txt', destination: path.join(outsideDir, 'a.txt') }), /outside the working directory/)
+  await expectFailure(() => run(tools, 'fs_delete', { path: path.join(outsideDir, 'secret.txt') }), /working directory/)
+  await expectFailure(() => run(tools, 'fs_copy', { path: 'a.txt', destination: path.join(outsideDir, 'a.txt') }), /working directory/)
+})
+
+await test('reads outside the working directory stay allowed', async () => {
+  const value = await run(tools, 'fs_copy', { path: path.join(outsideDir, 'secret.txt'), destination: 'from-outside.txt' })
+  assert.equal(await fsp.readFile(path.join(root, 'from-outside.txt'), 'utf8'), 'x')
+  assert.equal(value.kind, 'file')
 })
 
 await test('outside-destination refusal says what to do instead', async () => {
   const error = await expectFailure(
     () => run(tools, 'fs_copy', { path: 'a.txt', destination: path.join(outsideDir, 'blocked.txt') }),
-    /outside the working directory/,
+    /working directory/,
   )
   assert.match(error.message, /ask the user/)
   assert.equal(await fsp.access(path.join(outsideDir, 'blocked.txt')).then(() => true, () => false), false)
@@ -184,7 +194,7 @@ await test('top-level data directories are refused', async () => {
   const loose = makeCtx(root, { confineToWorkingDirectory: false })
   const driveRoot = path.parse(root).root
   const usersDir = path.join(driveRoot, 'Users')
-  await expectFailure(() => run(loose.tools, 'fs_delete', { path: usersDir }), /top-level data directory/)
+  await expectFailure(() => run(loose.tools, 'fs_delete', { path: usersDir }), /drive-root level|top-level data directory/)
 })
 
 await test('symlinked sources are refused', async () => {
@@ -284,6 +294,59 @@ await test('audit trail records operations', async () => {
   assert.ok(lines.length >= 3)
   assert.ok(lines.every((line) => typeof line.at === 'string' && typeof line.tool === 'string'))
   assert.ok(lines.some((line) => line.tool === 'fs_rename' && line.ok === true))
+})
+
+await test('a read-only policy refuses writes', async () => {
+  const ro = makeCtx(root, {}, { mode: 'read-only', workspaceRoot: root })
+  await expectFailure(() => run(ro.tools, 'fs_delete', { path: 'a.txt' }), /read-only/)
+  await expectFailure(() => run(ro.tools, 'fs_copy', { path: 'a.txt', destination: 'ro-copy.txt' }), /read-only/)
+})
+
+await test('a workspace-write policy confines writes to its roots', async () => {
+  const ww = makeCtx(root, {}, { mode: 'workspace-write', workspaceRoot: root })
+  const value = await run(ww.tools, 'fs_copy', { path: 'a.txt', destination: 'ww-copy.txt' })
+  assert.equal(value.destination, path.join(root, 'ww-copy.txt'))
+  await expectFailure(
+    () => run(ww.tools, 'fs_copy', { path: 'a.txt', destination: path.join(outsideDir, 'ww.txt') }),
+    /does not allow writing/,
+  )
+})
+
+await test('a danger-full-access policy allows writes outside the working directory', async () => {
+  const full = makeCtx(root, {}, { mode: 'danger-full-access', workspaceRoot: root })
+  const value = await run(full.tools, 'fs_copy', { path: 'a.txt', destination: path.join(outsideDir, 'full.txt') })
+  assert.equal(value.destination, path.join(outsideDir, 'full.txt'))
+  assert.equal(await fsp.readFile(path.join(outsideDir, 'full.txt'), 'utf8'), 'hello')
+  await run(full.tools, 'fs_delete', { path: path.join(outsideDir, 'full.txt') })
+  assert.equal(await fsp.access(path.join(outsideDir, 'full.txt')).then(() => true, () => false), false)
+})
+
+await test('even danger-full-access refuses a directory that contains the working directory', async () => {
+  const full = makeCtx(root, {}, { mode: 'danger-full-access', workspaceRoot: root })
+  await expectFailure(() => run(full.tools, 'fs_delete', { path: base }), /contains the working directory/)
+})
+
+await test('even danger-full-access refuses drive-root-level deletes', async () => {
+  if (process.platform !== 'win32') return 'skip'
+  const full = makeCtx(root, {}, { mode: 'danger-full-access', workspaceRoot: root })
+  const usersDir = path.join(path.parse(root).root, 'Users')
+  await expectFailure(() => run(full.tools, 'fs_delete', { path: usersDir }), /drive-root level/)
+})
+
+await test('even danger-full-access refuses operating-system files', async () => {
+  if (process.platform !== 'win32') return 'skip'
+  const full = makeCtx(root, {}, { mode: 'danger-full-access', workspaceRoot: root })
+  const hosts = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'drivers', 'etc', 'hosts')
+  await expectFailure(() => run(full.tools, 'fs_delete', { path: hosts }), /operating-system files/)
+})
+
+await test('the shell guard blocks direct .NET deletion APIs', async () => {
+  const denial = guard({
+    name: 'pwsh',
+    arguments: { command: "Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory('C:\\Users\\x','OnlyErrorDialogs','SendToRecycleBin')" },
+  })
+  assert.ok(denial?.reason)
+  assert.match(denial.reason, /fs_delete/)
 })
 
 console.log(`\n${passed} checks passed, ${skipped} skipped${canSpawn ? '' : ' (child processes blocked here; recycle-bin path needs in-app verification)'}`)
