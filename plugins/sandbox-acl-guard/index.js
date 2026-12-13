@@ -15,9 +15,10 @@
  */
 
 import { spawnSync } from 'node:child_process'
-import { writeFileSync } from 'node:fs'
+import { readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 const SCRIPT_NAME = 'dsh-sandbox-acl-guard.ps1'
 
@@ -84,6 +85,39 @@ if ($afterExplicit.Count -eq 0 -and -not $afterLow) {
 const scriptPath = path.join(tmpdir(), SCRIPT_NAME)
 let scriptReady = false
 
+// Machine-local path list kept beside this plugin and excluded from the repository:
+// tracked code stays public, personal workspace paths stay on the machine.
+const pluginDir = path.dirname(fileURLToPath(import.meta.url))
+const localPathsFile = path.join(pluginDir, 'paths.local.json')
+
+/**
+ * Read the untracked path list. Accepts either a bare array or `{ "paths": [...] }`.
+ * Re-read on every sweep so editing the file needs no reload.
+ */
+function readLocalPaths() {
+  let raw
+  try {
+    raw = readFileSync(localPathsFile, 'utf8')
+  } catch (error) {
+    if (error && error.code === 'ENOENT') return []
+    console.warn('[sandbox-acl-guard] cannot read paths.local.json:', error)
+    return []
+  }
+  let parsed
+  try {
+    parsed = JSON.parse(raw)
+  } catch (error) {
+    console.warn('[sandbox-acl-guard] paths.local.json is not valid JSON:', error)
+    return []
+  }
+  const list = Array.isArray(parsed) ? parsed : parsed && parsed.paths
+  if (!Array.isArray(list)) {
+    console.warn('[sandbox-acl-guard] paths.local.json: expected an array or { "paths": [...] }')
+    return []
+  }
+  return list.filter((entry) => typeof entry === 'string' && entry.length > 0)
+}
+
 function ensureScript() {
   if (scriptReady) return
   writeFileSync(scriptPath, PS_SCRIPT, 'utf8')
@@ -107,7 +141,8 @@ function repair(target) {
 
 function collectTargets(ctx, config) {
   const targets = new Set()
-  for (const entry of config.paths || []) {
+  const entries = [...(config.paths || []), ...readLocalPaths()]
+  for (const entry of entries) {
     if (typeof entry === 'string' && entry.length > 0) targets.add(entry)
   }
   try {

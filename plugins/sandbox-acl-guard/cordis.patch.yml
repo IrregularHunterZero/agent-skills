@@ -4,6 +4,3 @@
       config:
         enabled: true
         delayMs: 1500
-        paths:
-          - 'E:\Program Files\Steam\steamapps'
-          - 'D:\Thinking'

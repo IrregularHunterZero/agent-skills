@@ -41,9 +41,23 @@ needed, so cleaning mid-session would break the sandbox's own writes.
   config:
     enabled: true          # false disables the plugin entirely
     delayMs: 1500          # startup sweep delay
-    paths:                 # extra directories; workspace registry paths are added automatically
-      - 'D:\some\old\workspace'
 ```
+
+Extra directories come from a machine-local file beside this plugin, not from the tracked
+patch, so personal paths never enter the repository:
+
+```
+plugins/sandbox-acl-guard/paths.local.json     # untracked, see .gitignore
+plugins/sandbox-acl-guard/paths.example.json   # tracked template
+```
+
+```json
+{ "paths": ["D:/some/old/workspace"] }
+```
+
+A bare JSON array works too. The file is re-read on every sweep, so editing it needs no
+reload; `paths` in the Loader row is still honoured and merges with it. Workspace registry
+paths are always added automatically.
 
 ## Limitations
 
