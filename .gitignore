@@ -21,6 +21,3 @@
 *.log
 *.pid
 *.tmp
-
-# 4. 本机私有配置：不进仓库，模板见 plugins/sandbox-acl-guard/paths.example.json
-**/paths.local.json
